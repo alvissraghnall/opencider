@@ -6,14 +6,13 @@ package main
 import (
 	"encoding/binary"
 	"fmt"
-	"io"
-	"log"
-	"net"
 	"os"
 	"syscall"
 
 	"golang.org/x/sys/unix"
 )
+
+const MAX_MSG_LEN = 32 << 20
 
 type Conn struct {
 	fd int
@@ -24,56 +23,6 @@ type Conn struct {
 
 	in  []byte
 	out []byte
-}
-
-func readFull(conn net.Conn, buf []byte) error {
-	_, err := io.ReadFull(conn, buf)
-	return err
-}
-
-const K_MAX_MSG uint = 1 << 12
-
-func oneRequest(conn net.Conn) ([]byte, error) {
-	// Read 4-byte length prefix
-	var lenBuf [4]byte
-	if err := readFull(conn, lenBuf[:]); err != nil {
-		return nil, err
-	}
-
-	msgLen := binary.LittleEndian.Uint32(lenBuf[:])
-
-	if msgLen > uint32(K_MAX_MSG) {
-		return nil, fmt.Errorf("message too large: %d", msgLen)
-	}
-
-	msg := make([]byte, msgLen)
-	if err := readFull(conn, msg); err != nil {
-		return nil, err
-	}
-
-	fmt.Printf("client says: %.*s\n", msgLen, msg)
-
-	var reply []byte = []byte("world")
-
-	if err := writeMessage(conn, reply); err != nil {
-		return nil, err
-	}
-
-	return msg, nil
-
-}
-
-func writeMessage(conn net.Conn, msg []byte) error {
-	var lenBuf [4]byte
-	binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(msg)))
-
-	if _, err := conn.Write(lenBuf[:]); err != nil {
-		return err
-	}
-	if _, err := conn.Write(msg); err != nil {
-		return err
-	}
-	return nil
 }
 
 func createListener(port int) (int, error) {
@@ -98,7 +47,7 @@ func createListener(port int) (int, error) {
 	return fd, nil
 }
 
-func msg(msg []byte) {
+func msg(msg string) {
 	fmt.Fprintf(os.Stderr, "%s\n", msg)
 }
 
@@ -168,6 +117,121 @@ func acceptClient(fd int) *Conn {
 	}
 }
 
+// process 1 request if there is enough data
+func tryOneRequest(conn *Conn) bool {
+	if len(conn.in) < 4 {
+		return false // need more bytes
+	}
+	msgLen := binary.LittleEndian.Uint32(conn.in[:4])
+
+	if msgLen > MAX_MSG_LEN {
+		msg("Too Long!")
+		conn.wantClose = true
+		return false // want close
+	}
+
+	if uint32(len(conn.in)) < 4+msgLen {
+		return false // not enough bytes yet
+	}
+
+	// full message is available
+	payload := conn.in[4 : 4+msgLen]
+	fmt.Printf("client says: len:%d data:%.*s\n",
+		msgLen, 100, payload)
+
+	// echo back
+	out := make([]byte, 4+msgLen)
+	binary.BigEndian.PutUint32(out[:4], msgLen)
+	copy(out[4:], payload)
+
+	conn.out = append(conn.out, out...)
+
+	// remove processed message from incoming buffer
+	conn.in = conn.in[4+msgLen:]
+
+	return true
+}
+
+// handleRead handles reading from a file descriptor in a low-level event loop.
+func handleRead(conn *Conn) {
+	buf := make([]byte, 64*1024)
+
+	// 1. Allocate a buffer for reading
+	//    - Use a fixed-size byte slice, e.g., 64KB, to minimize syscalls.
+	//    - This buffer is only temporary; append the read bytes to conn.incoming.
+
+	rv, err := unix.Read(conn.fd, buf)
+	if err != nil {
+		if errno, ok := errnoFromErr(err); ok {
+			if rv < 0 && (errno == unix.EAGAIN || errno == unix.EWOULDBLOCK) {
+				return
+			}
+			msgErrno("read() error", err)
+			conn.wantClose = true
+			return
+		}
+	}
+
+	if rv == 0 {
+		if len(conn.in) == 0 {
+			msg("client closed connection normally")
+		} else {
+			msg("Unexpected EOF")
+		}
+		conn.wantClose = true
+		return
+	}
+
+	conn.in = append(conn.in, buf[:rv]...)
+
+	for tryOneRequest(conn) {
+	}
+
+	if len(conn.out) > 0 {
+		conn.wantRead = false
+		conn.wantWrite = true
+		handleWrite(conn)
+		return
+	} else {
+		conn.wantRead = true
+	}
+
+}
+
+func handleWrite(conn *Conn) {
+	// we should only be here if there is data queued to send.
+	// If outgoing is empty, the event loop logic is broken.
+	if len(conn.out) <= 0 {
+		panic("Event loop logic broken!")
+	}
+
+	rv, err := unix.Write(conn.fd, conn.out)
+	if err != nil {
+		if errno, ok := errnoFromErr(err); ok {
+			if rv < 0 && (errno == unix.EAGAIN || errno == unix.EWOULDBLOCK) {
+				return //not ready yet
+			}
+			// If write failed for any other reason, mark the connection for closing and stop doing further work on this connection
+			msgErrno("write() error", err)
+			conn.wantClose = true
+			return
+		}
+	}
+
+	// Remove rv bytes (bytes succewssfully written) from the front of the outgoing buffer.
+	conn.out = conn.out[rv:]
+
+	// Update what events we want to listen for next.
+	// If there's no more data to send:
+	if len(conn.out) == 0 {
+		conn.wantRead = true
+		conn.wantWrite = false
+	} else {
+		// - Keep watching for write readiness
+		conn.wantWrite = true
+	}
+}
+
 func main() {
 
 	fd, err := createListener(7116)
@@ -219,72 +283,49 @@ func main() {
 			}
 		}
 
-		// if pollArgs[0].Revents {
-		// if
-		// }
-
-		// if (poll_args[0].revents) {
-		//           if (Conn *conn = handle_accept(fd)) {
-		//               // put it into the map
-		//               if (fd2conn.size() <= (size_t)conn->fd) {
-		//                   fd2conn.resize(conn->fd + 1);
-		//               }
-		//               assert(!fd2conn[conn->fd]);
-		//               fd2conn[conn->fd] = conn;
-		//           }
-		//       }
-
-	}
-
-	// Listen on port 7116
-	listen, err := net.Listen("tcp", "localhost:7116")
-	if err != nil {
-		log.Fatal("Error starting server:", err)
-	}
-	defer listen.Close()
-
-	fmt.Println("Server is listening on port 7116...")
-
-	for {
-		// Accept new client connections
-		conn, err := listen.Accept()
-		if err != nil {
-			log.Println("Error accepting connection:", err)
-			continue
+		if pollArgs[0].Revents != 0 {
+			if conn := acceptClient(fd); conn != nil {
+				// if conn.fd >= len(fdToConn) {
+				// 	fdToConn = append(fdToConn, make([]*Conn, conn.fd-len(fdToConn)+1)...)
+				// }
+				fdToConn = ensureSize(fdToConn, conn.fd)
+				if fdToConn[conn.fd] != nil {
+					panic("fdToConn[conn.fd] already has value!")
+				}
+				fdToConn[conn.fd] = conn
+			}
 		}
 
-		// Handle client requests in a separate goroutine
-		go handleConnection(conn)
+		for i := range pollArgs[1:] {
+			ready := pollArgs[i].Revents
+			if ready == 0 {
+				continue
+			}
+			connec := fdToConn[pollArgs[i].Fd]
+			if ready > 0&unix.POLLIN {
+				if !connec.wantRead {
+					panic("conn should want read?")
+				}
+				handleRead(connec)
+			}
+			if ready > 0&unix.POLLOUT {
+				if !connec.wantWrite {
+					panic("conn should want write?")
+				}
+				handleWrite(connec)
+			}
+			if (ready > 0&unix.POLLERR) || connec.wantClose {
+				unix.Close(connec.fd)
+				fdToConn[connec.fd] = nil
+			}
+		}
+
 	}
 }
 
-func handleConnection(conn net.Conn) {
-	// Close the connection after sending the response
-	defer conn.Close()
-	// Read the message from the client
-	// buffer := make([]byte, 1024)
-	// n, err := conn.Read(buffer)
-	// if err != nil {
-	// 	log.Println("Error reading from client:", err)
-	// 	conn.Close()
-	// 	return
-	// }
-
-	// // Print the message from the client
-	// fmt.Printf("Received from client: %s\n", string(buffer[:n]))
-
-	// // Send a response to the client
-	// _, err = conn.Write([]byte("Hello, client!"))
-	// if err != nil {
-	// 	log.Println("Error sending response to client:", err)
-	// }
-
-	for {
-		_, err := oneRequest(conn)
-		if err != nil {
-			break
-		}
-
+func ensureSize[T any](s []T, n int) []T {
+	if n >= len(s) {
+		s = append(s, make([]T, n-len(s)+1)...)
 	}
-
+	return s
 }
