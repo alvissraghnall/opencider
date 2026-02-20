@@ -125,7 +125,7 @@ func tryOneRequest(conn *Conn) bool {
 	msgLen := binary.LittleEndian.Uint32(conn.in[:4])
 
 	if msgLen > MAX_MSG_LEN {
-		msg("Too Long!")
+		msg(fmt.Sprintf("Message length: %d Too Long. Need < %d\n", msgLen, MAX_MSG_LEN))
 		conn.wantClose = true
 		return false // want close
 	}
@@ -135,31 +135,43 @@ func tryOneRequest(conn *Conn) bool {
 	}
 
 	// full message is available
-	payload := conn.in[4 : 4+msgLen]
-	fmt.Printf("client says: len:%d data:%.*s\n",
-		msgLen, 100, payload)
+	// payload := conn.in[4 : 4+msgLen]
+	// fmt.Printf("client says: len:%d data:%.*s\n",
+	// 	msgLen, 100, payload)
 
-	// echo back
-	out := make([]byte, 4+msgLen)
-	binary.BigEndian.PutUint32(out[:4], msgLen)
-	copy(out[4:], payload)
+	// // echo back
+	// out := make([]byte, 4+msgLen)
+	// binary.LittleEndian.PutUint32(out[:4], msgLen)
+	// copy(out[4:], payload)
 
-	conn.out = append(conn.out, out...)
+	// conn.out = append(conn.out, out...)
+	//
+	var request []byte = conn.in[4:]
 
+	cmd, success := parseReq(request)
+	if !success {
+		msg("Bad Request!")
+		conn.wantClose = true
+		return false
+	}
+
+	resp := Response{}
+	doRequest(cmd, resp)
+	conn.out = makeResponse(resp, conn.out)
+
+	println(len(conn.in))
 	// remove processed message from incoming buffer
 	conn.in = conn.in[4+msgLen:]
+
+	println(len(conn.in))
 
 	return true
 }
 
-// handleRead handles reading from a file descriptor in a low-level event loop.
 func handleRead(conn *Conn) {
 	buf := make([]byte, 64*1024)
 
 	// 1. Allocate a buffer for reading
-	//    - Use a fixed-size byte slice, e.g., 64KB, to minimize syscalls.
-	//    - This buffer is only temporary; append the read bytes to conn.incoming.
-
 	rv, err := unix.Read(conn.fd, buf)
 	if err != nil {
 		if errno, ok := errnoFromErr(err); ok {
@@ -191,10 +203,10 @@ func handleRead(conn *Conn) {
 		conn.wantRead = false
 		conn.wantWrite = true
 		handleWrite(conn)
-		return
 	} else {
 		conn.wantRead = true
 	}
+	return
 
 }
 
@@ -296,27 +308,35 @@ func main() {
 			}
 		}
 
-		for i := range pollArgs[1:] {
-			ready := pollArgs[i].Revents
+		for _, pfd := range pollArgs[1:] {
+			ready := pfd.Revents
 			if ready == 0 {
 				continue
 			}
-			connec := fdToConn[pollArgs[i].Fd]
-			if ready > 0&unix.POLLIN {
+
+			connec := fdToConn[pfd.Fd]
+
+			if ready&unix.POLLIN != 0 {
 				if !connec.wantRead {
 					panic("conn should want read?")
 				}
 				handleRead(connec)
 			}
-			if ready > 0&unix.POLLOUT {
+
+			if ready&unix.POLLOUT != 0 {
 				if !connec.wantWrite {
 					panic("conn should want write?")
 				}
 				handleWrite(connec)
 			}
-			if (ready > 0&unix.POLLERR) || connec.wantClose {
+
+			if ready&unix.POLLERR != 0 || connec.wantClose {
 				unix.Close(connec.fd)
 				fdToConn[connec.fd] = nil
+			}
+
+			if ready&(unix.POLLHUP|unix.POLLERR) != 0 {
+				connec.wantClose = true
 			}
 		}
 
@@ -328,4 +348,105 @@ func ensureSize[T any](s []T, n int) []T {
 		s = append(s, make([]T, n-len(s)+1)...)
 	}
 	return s
+}
+
+func parseReq(data []byte) ([]string, bool) {
+	// parse data...
+	// append to out
+	var out []string
+
+	length, data, read := readU32(data)
+
+	if !read {
+		return nil, false
+
+	}
+
+	if length > MAX_MSG_LEN {
+		return nil, false
+	}
+
+	for uint32(len(out)) < length {
+		_length, data, isRead := readU32(data)
+		if !isRead {
+			return nil, false
+		}
+		str, data, success := readStr(data, int(_length))
+		if !success {
+			return nil, false
+		}
+		out = append(out, str)
+
+	}
+
+	if len(data) != 0 {
+		return nil, false
+	}
+
+	return out, true
+}
+
+func readU32(cur []byte) (uint32, []byte, bool) {
+	if len(cur) < 4 {
+		return 0, cur, false
+	}
+	val := binary.LittleEndian.Uint32(cur[:4])
+	return val, cur[4:], true
+}
+
+func readStr(cur []byte, n int) (string, []byte, bool) {
+	if len(cur) < n {
+		return "", cur, false
+	}
+	s := string(cur[:n])
+	return s, cur[n:], true
+}
+
+type Response struct {
+	status uint32
+	data   []byte
+}
+
+// placeholder; implemented later
+var gData = make(map[string]string)
+
+func doRequest(cmd []string, out Response) {
+	if len(cmd) == 2 && cmd[0] == "get" {
+		if value, ok := gData[cmd[1]]; ok {
+			fmt.Println("Found key with value:", value)
+			out.data = []byte(value)
+		} else {
+			out.status = ResNx // not found
+			return
+		}
+
+	} else if len(cmd) == 3 && cmd[0] == "set" {
+		gData[cmd[1]], cmd[2] = cmd[2], gData[cmd[1]]
+	} else if len(cmd) == 2 && cmd[0] == "del" {
+		delete(gData, cmd[1])
+	} else {
+		out.status = ResErr // unrecognized command
+	}
+}
+
+func swapMaps[K comparable, V any](a, b map[K]V) (map[K]V, map[K]V) {
+	a, b = b, a
+	return a, b
+}
+
+const (
+	ResOk  = 0
+	ResErr = 1
+	ResNx  = 2
+)
+
+func makeResponse(resp Response, out []byte) []byte {
+	var responseLen uint32 = uint32(len(resp.data))
+	val := make([]byte, 4+4+responseLen)
+
+	binary.LittleEndian.PutUint32(val[:4], responseLen)
+	binary.LittleEndian.PutUint32(val[4:4+4], resp.status)
+	copy(val[4+4:], resp.data)
+	out = append(out, val...)
+	return out
 }

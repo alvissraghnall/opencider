@@ -6,9 +6,9 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"syscall"
 
@@ -40,28 +40,32 @@ func die(errno error, msg string) {
 }
 
 func sendReq(fd int, data []byte) error {
-	lld := len(data)
-	if MAX_MSG_LEN < len(data) {
-		return fmt.Errorf("message too long")
-	}
+	// lld := len(data)
+	// if MAX_MSG_LEN < len(data) {
+	// 	return fmt.Errorf("message too long")
+	// }
 
-	wbuf := make([]byte, 4+lld)
-	binary.BigEndian.PutUint32(wbuf[:4], uint32(lld))
-	copy(wbuf[4:], data)
-	println("calladoooo")
-	return writeAll(fd, wbuf)
+	var lenBuf [4]byte
+	binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(data)))
+
+	writeAll(fd, lenBuf[:])
+	return writeAll(fd, data)
+
+	// wbuf := make([]byte, 4+lld)
+	// binary.LittleEndian.PutUint32(wbuf[:4], uint32(lld))
+	// copy(wbuf[4:], data)
+	// println("calladoooo")
+	// return writeAll(fd, wbuf)
 }
 
 func ReadResponse(fd int) error {
 	var rbuf [4]byte
 	if err := readFull(fd, rbuf[:]); err != nil {
 
-		if errno, ok := err.(syscall.Errno); ok {
-			if errno == 0 {
-				msg("EOF")
-			} else {
-				msg("read() error")
-			}
+		if _, ok := err.(syscall.Errno); ok {
+			msg("read() error")
+		} else if errors.Is(err, io.EOF) {
+			msg("EOF")
 		}
 		return err
 	}
@@ -79,7 +83,7 @@ func ReadResponse(fd int) error {
 		return err
 	}
 
-	fmt.Printf("len:%u data:%.*s\n", msgLen, 100, payload)
+	fmt.Printf("len:%d data:%.*s\n", msgLen, 100, payload)
 
 	return nil
 }
@@ -92,23 +96,20 @@ func main() {
 	}
 
 	sockAddr := unix.SockaddrInet4{Port: 7116}
-	copy(sockAddr.Addr[:], []byte{0, 0, 0, 0})
+	copy(sockAddr.Addr[:], []byte{127, 0, 0, 1})
 
 	if err = unix.Connect(fd, &sockAddr); err != nil {
 		die(err, "connect()")
 	}
 
-	queryList := []string{"hello1", "hello2", "hello3", string(bytes.Repeat([]byte{'z'}, MAX_MSG_LEN)), string(bytes.Repeat([]byte{'z'}, MAX_MSG_LEN+400)), "hello5"}
+	queryList := []string{"hello1", "hello2", "hello3", string(bytes.Repeat([]byte{'z'}, MAX_MSG_LEN)), "hello6x", string(bytes.Repeat([]byte{'z'}, MAX_MSG_LEN+400)), "hello5"}
 
 	for _, s := range queryList {
 		if err := sendReq(fd, []byte(s)); err != nil {
 			unix.Close(fd)
 			return
 		}
-		println(s)
-	}
 
-	for range queryList {
 		if err := ReadResponse(fd); err != nil {
 			unix.Close(fd)
 			return
@@ -125,51 +126,10 @@ func main() {
 	return
 }
 
-const K_MAX_MSG uint32 = 1 << 12
-
-func query(conn net.Conn, text []byte) error {
-
-	var len uint32 = uint32(len(text))
-
-	if len > K_MAX_MSG {
-		return fmt.Errorf("message too large: %d", len)
-	}
-
-	if err := writeMessage(conn, text); err != nil {
-		return err
-	}
-	// Read 4-byte length prefix
-	var lenBuf [4]byte
-
-	msgLen := binary.LittleEndian.Uint32(lenBuf[:])
-
-	if msgLen > uint32(K_MAX_MSG) {
-		return fmt.Errorf("message too large: %d", msgLen)
-	}
-
-	msg := make([]byte, msgLen)
-
-	fmt.Printf("server says: %.*s\n", msgLen, msg)
-
-	return nil
-}
-
-func writeMessage(conn net.Conn, msg []byte) error {
-	var lenBuf [4]byte
-	binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(msg)))
-
-	if _, err := conn.Write(lenBuf[:]); err != nil {
-		return err
-	}
-	if _, err := conn.Write(msg); err != nil {
-		return err
-	}
-	return nil
-}
-
 func writeAll(fd int, buf []byte) error {
 	for len(buf) > 0 {
 		n, err := unix.Write(fd, buf)
+		// unix.Sendto(fd, buf, unix.MSG_NOSIGNAL, nil)
 		if err != nil {
 			return err
 		}
@@ -177,7 +137,6 @@ func writeAll(fd int, buf []byte) error {
 			return io.EOF
 		}
 		buf = buf[n:]
-		println(buf)
 	}
 	return nil
 }
@@ -192,7 +151,6 @@ func readFull(fd int, buf []byte) error {
 			return io.EOF
 		}
 		buf = buf[n:]
-		println(buf)
 	}
 	return nil
 }
