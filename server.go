@@ -12,7 +12,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const MAX_MSG_LEN = 32 << 20
+const (
+	MAX_STR_COUNT = 1 << 10
+	MAX_STR_LEN   = 1 << 12
+)
 
 type Conn struct {
 	fd int
@@ -124,8 +127,8 @@ func tryOneRequest(conn *Conn) bool {
 	}
 	msgLen := binary.LittleEndian.Uint32(conn.in[:4])
 
-	if msgLen > MAX_MSG_LEN {
-		msg(fmt.Sprintf("Message length: %d Too Long. Need < %d\n", msgLen, MAX_MSG_LEN))
+	if msgLen > MAX_STR_LEN {
+		msg(fmt.Sprintf("Message length: %d Too Long. Need < %d\n", msgLen, MAX_STR_LEN))
 		conn.wantClose = true
 		return false // want close
 	}
@@ -146,8 +149,7 @@ func tryOneRequest(conn *Conn) bool {
 
 	// conn.out = append(conn.out, out...)
 	//
-	var request []byte = conn.in[4:]
-
+	var request []byte = conn.in[4 : 4+msgLen]
 	cmd, success := parseReq(request)
 	if !success {
 		msg("Bad Request!")
@@ -156,7 +158,7 @@ func tryOneRequest(conn *Conn) bool {
 	}
 
 	resp := Response{}
-	doRequest(cmd, resp)
+	doRequest(cmd, &resp)
 	conn.out = makeResponse(resp, conn.out)
 
 	println(len(conn.in))
@@ -178,6 +180,7 @@ func handleRead(conn *Conn) {
 			if rv < 0 && (errno == unix.EAGAIN || errno == unix.EWOULDBLOCK) {
 				return
 			}
+			println("$$$")
 			msgErrno("read() error", err)
 			conn.wantClose = true
 			return
@@ -351,38 +354,56 @@ func ensureSize[T any](s []T, n int) []T {
 }
 
 func parseReq(data []byte) ([]string, bool) {
-	// parse data...
-	// append to out
 	var out []string
 
-	length, data, read := readU32(data)
-
-	if !read {
-		return nil, false
-
-	}
-
-	if length > MAX_MSG_LEN {
+	// Step 1: read number of strings
+	length, data, ok := readU32(data)
+	println(length, len(data))
+	if !ok {
 		return nil, false
 	}
 
-	for uint32(len(out)) < length {
-		_length, data, isRead := readU32(data)
-		if !isRead {
+	// Limit number of strings to prevent DoS
+	if length > MAX_STR_COUNT {
+		return nil, false
+	}
+
+	// Step 2: read each string
+	for i := uint32(0); i < length; i++ {
+		println("START ITER", i, "len(data) =", len(data))
+		if len(data) < 4 {
 			return nil, false
 		}
-		str, data, success := readStr(data, int(_length))
-		if !success {
+		strLen := binary.LittleEndian.Uint32(data[:4])
+		println(strLen)
+		data = data[4:]
+
+		println(len(data))
+		// if !ok {
+		// 	return nil, false
+		// }
+		if strLen > MAX_STR_LEN {
 			return nil, false
 		}
+
+		var str string
+		str, data, ok = readStr(data, int(strLen))
+		if !ok {
+			return nil, false
+		}
+
+		println(str, len(data), ok)
+
 		out = append(out, str)
-
+		println(i, length, i < length, len(data))
 	}
 
 	if len(data) != 0 {
+		println(len(data))
 		return nil, false
 	}
 
+	fmt.Println(out)
 	return out, true
 }
 
@@ -410,7 +431,7 @@ type Response struct {
 // placeholder; implemented later
 var gData = make(map[string]string)
 
-func doRequest(cmd []string, out Response) {
+func doRequest(cmd []string, out *Response) {
 	if len(cmd) == 2 && cmd[0] == "get" {
 		if value, ok := gData[cmd[1]]; ok {
 			fmt.Println("Found key with value:", value)
@@ -421,7 +442,8 @@ func doRequest(cmd []string, out Response) {
 		}
 
 	} else if len(cmd) == 3 && cmd[0] == "set" {
-		gData[cmd[1]], cmd[2] = cmd[2], gData[cmd[1]]
+		// gData[cmd[1]], cmd[2] = cmd[2], gData[cmd[1]]
+		gData[cmd[1]] = cmd[2]
 	} else if len(cmd) == 2 && cmd[0] == "del" {
 		delete(gData, cmd[1])
 	} else {
@@ -441,7 +463,7 @@ const (
 )
 
 func makeResponse(resp Response, out []byte) []byte {
-	var responseLen uint32 = uint32(len(resp.data))
+	var responseLen uint32 = uint32(len(resp.data)) + 4
 	val := make([]byte, 4+4+responseLen)
 
 	binary.LittleEndian.PutUint32(val[:4], responseLen)

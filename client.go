@@ -4,7 +4,6 @@
 package main
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -15,7 +14,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const MAX_MSG_LEN = 32 << 20
+const MAX_MSG_LEN = 1 << 12
 
 func msg(msg string) {
 	fmt.Fprintf(os.Stderr, "%s\n", msg)
@@ -39,52 +38,71 @@ func die(errno error, msg string) {
 	os.Exit(1)
 }
 
-func sendReq(fd int, data []byte) error {
-	// lld := len(data)
-	// if MAX_MSG_LEN < len(data) {
-	// 	return fmt.Errorf("message too long")
-	// }
+func sendReq(fd int, cmd []string) error {
+	var totalLen uint32 = 4 // for argc
 
-	var lenBuf [4]byte
-	binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(data)))
+	for _, s := range cmd {
+		totalLen += 4 + uint32(len(s))
+	}
 
-	writeAll(fd, lenBuf[:])
-	return writeAll(fd, data)
+	if totalLen > MAX_MSG_LEN {
+		return fmt.Errorf("message too long")
+	}
 
-	// wbuf := make([]byte, 4+lld)
-	// binary.LittleEndian.PutUint32(wbuf[:4], uint32(lld))
-	// copy(wbuf[4:], data)
-	// println("calladoooo")
-	// return writeAll(fd, wbuf)
+	buf := make([]byte, 4+totalLen)
+
+	// total length
+	binary.LittleEndian.PutUint32(buf[0:4], totalLen)
+
+	// argc
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(len(cmd)))
+
+	cur := 8
+	for _, s := range cmd {
+		binary.LittleEndian.PutUint32(buf[cur:cur+4], uint32(len(s)))
+		cur += 4
+
+		copy(buf[cur:cur+len(s)], s)
+		cur += len(s)
+	}
+
+	return writeAll(fd, buf)
 }
 
 func ReadResponse(fd int) error {
-	var rbuf [4]byte
-	if err := readFull(fd, rbuf[:]); err != nil {
-
-		if _, ok := err.(syscall.Errno); ok {
-			msg("read() error")
-		} else if errors.Is(err, io.EOF) {
+	var hdr [4]byte
+	if err := readFull(fd, hdr[:]); err != nil {
+		if errors.Is(err, io.EOF) {
 			msg("EOF")
+		} else {
+			msg("read() error")
 		}
 		return err
 	}
 
-	msgLen := binary.LittleEndian.Uint32(rbuf[:4])
+	msgLen := binary.LittleEndian.Uint32(hdr[:])
 
 	if msgLen > MAX_MSG_LEN {
-		msg("Too Long!")
-		return fmt.Errorf("Message too long.")
+		msg("too long")
+		return fmt.Errorf("message too long")
 	}
 
 	payload := make([]byte, msgLen)
 	if err := readFull(fd, payload); err != nil {
+		println("RRRR")
 		msg("read() error")
 		return err
 	}
 
-	fmt.Printf("len:%d data:%.*s\n", msgLen, 100, payload)
+	if msgLen < 4 {
+		msg("bad response")
+		return fmt.Errorf("bad response")
+	}
 
+	rescode := binary.LittleEndian.Uint32(payload[:4])
+	message := payload[4:]
+
+	fmt.Printf("server says: [%d] %s\n", rescode, string(message))
 	return nil
 }
 
@@ -102,20 +120,23 @@ func main() {
 		die(err, "connect()")
 	}
 
-	queryList := []string{"hello1", "hello2", "hello3", string(bytes.Repeat([]byte{'z'}, MAX_MSG_LEN)), "hello6x", string(bytes.Repeat([]byte{'z'}, MAX_MSG_LEN+400)), "hello5"}
+	// queryList := []string{"hello1", "hello2", "hello3", string(bytes.Repeat([]byte{'z'}, MAX_MSG_LEN)), "hello6x", string(bytes.Repeat([]byte{'z'}, MAX_MSG_LEN+400)), "hello5"}
 
-	for _, s := range queryList {
-		if err := sendReq(fd, []byte(s)); err != nil {
-			unix.Close(fd)
-			return
-		}
-
-		if err := ReadResponse(fd); err != nil {
-			unix.Close(fd)
-			return
-		}
+	cmd := os.Args[1:]
+	if len(cmd) == 0 {
+		fmt.Println("usage: client arg1 arg2 ...")
+		return
 	}
 
+	if err := sendReq(fd, cmd); err != nil {
+		unix.Close(fd)
+		return
+	}
+
+	if err := ReadResponse(fd); err != nil {
+		unix.Close(fd)
+		return
+	}
 	// for _, q := range []string{"hello1", "hello2", "hello3"} {
 	// 	if err := query(conn, []byte(q)); err != nil {
 	// 		log.Println(err)
